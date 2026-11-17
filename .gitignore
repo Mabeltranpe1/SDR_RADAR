@@ -1,0 +1,54 @@
+# --- MATLAB ---
+*.asv
+*.m~
+*.mex*
+slprj/
+*.slxc
+*.autosave
+octave-workspace
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# --- Capturas IQ y datos grandes (quedan solo en el equipo) ---
+*.npz
+*.npy
+*.mat
+*.iq
+*.cfile
+*.cs8
+*.cs16
+*.cf32
+*.sigmf-data
+*.bin
+*.dat
+*.wav
+capturas/
+datos/
+
+# --- Material de terceros y binarios (solo local) ---
+referencias/
+AERIS-10/
+matlab_R2026b_Linux/
+*.pdf
+*.pptx
+*.xlsx
+*.zip
+*.rar
+
+# --- Sistema y editores ---
+.~lock.*#
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# --- Credenciales ---
+.env
+*.key
+*.pem

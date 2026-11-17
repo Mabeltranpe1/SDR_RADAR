@@ -1,0 +1,18 @@
+name: radar-pae
+channels:
+  - conda-forge
+dependencies:
+  - soapysdr-module-uhd
+  - uhd
+  - numpy
+  - soapysdr
+  - pyqtgraph
+  - python=3.12
+  - scipy
+  - matplotlib
+  - pyfftw
+  - pyside6
+  - soapysdr-module-hackrf
+  - numba
+  - ipython
+  - hackrf

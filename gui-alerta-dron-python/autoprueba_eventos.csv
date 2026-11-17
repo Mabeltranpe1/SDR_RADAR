@@ -1,0 +1,6 @@
+Hora,Evento,Distancia_m,Doppler_Hz,Nivel_dB
+23:20:16,App abierta,,,
+23:20:16,Inicio: Simulacion,,,
+23:20:18,Calibracion iniciada,,,
+23:20:43,"Calibrado: umbral 13.6 dB, 0 celdas enmascaradas",,,13.6
+23:20:50,ALERTA: posible dron,742,-141,17.5
