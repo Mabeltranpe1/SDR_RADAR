@@ -28,6 +28,8 @@ def parametros():
         M=3, N=5,         # alerta si hay deteccion en M de los ultimos N cuadros
         md_banda=150.0,   # Hz, banda del micro-Doppler alrededor del eco
         ganancia=40.0,    # dB, ganancia del USRP (0-76)
+        fd_peine=100.0,   # Hz, LTE repite su estructura cada 10 ms: lineas falsas en multiplos de 100 Hz
+        fd_peine_ancho=8.0,  # Hz, se ignora +-este ancho alrededor de cada multiplo (0 = desactivado)
     )
 
 
@@ -107,7 +109,11 @@ def procesar(ref, vig, p, mascara=None):
     vc, r['canc_dB'] = eca(ref, vig, nlags + 4, p['eca_neg'])
     r['pot_res_dBFS'] = 10 * np.log10(np.mean(np.abs(vc) ** 2))
     P, dop, dist = mapa_rd(ref, vc, p['fs'], L, nlags)
-    usable = np.repeat((np.abs(dop) >= p['fd_min'])[:, None], nlags, 1)
+    ok = np.abs(dop) >= p['fd_min']
+    if p.get('fd_peine_ancho', 0) > 0:
+        resto = np.abs(dop) % p['fd_peine']
+        ok &= ~((np.minimum(resto, p['fd_peine'] - resto) <= p['fd_peine_ancho']) & (np.abs(dop) > p['fd_min']))
+    usable = np.repeat(ok[:, None], nlags, 1)
     if mascara is not None and mascara.shape == P.shape:
         usable &= mascara
     zona = usable & (np.abs(dop) <= p['fd_max'])[:, None] & (dist >= p['dist_min'])[None, :]
@@ -120,7 +126,8 @@ def procesar(ref, vig, p, mascara=None):
     r['micro_dB'] = 10 * np.log10(P[b, j].mean() / piso) if b.any() else float('nan')
     r.update(pico_lin=float(T[i, j]), pico_dB=10 * np.log10(max(T[i, j], 1e-300)),
              pico_fd=float(dop[i]), pico_dist=float(dist[j]), T=T,
-             mapa_dB=10 * np.log10(P / piso), dop=dop, dist=dist)
+             mapa_dB=10 * np.log10(P / piso), dop=dop, dist=dist,
+             usable_fd=ok | (np.abs(dop) < p['fd_min']))
     return r
 
 
