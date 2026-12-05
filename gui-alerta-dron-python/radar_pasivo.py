@@ -290,30 +290,42 @@ class EscenaCampo:
         sc = np.zeros((nsym, nfft), complex)
         sc[:, k] = (np.sign(self.rng.standard_normal((nsym, len(k))))
                     + 1j * np.sign(self.rng.standard_normal((nsym, len(k)))))
-        x = np.fft.ifft(sc, axis=1)
+        x = _ifft(sc, axis=1)
         x = np.hstack([x[:, -ncp:], x]).ravel()[:N]
         # estructura de trama de 10 ms: subtramas 0 y 5 mas cargadas (sincronismo y control)
         sub = (np.arange(N) / fs * 1000).astype(int) % 10
         x *= 1 + 0.12 * (sub == 0) + 0.06 * (sub == 5)
         return x / np.sqrt(np.mean(np.abs(x) ** 2))
 
+    def _cache(self, N, fs):
+        """Funciones de retardo de los trayectos fijos (no cambian entre cuadros)."""
+        clave = (N, fs)
+        if getattr(self, '_clave', None) != clave:
+            self._clave = clave
+            self._f = np.fft.fftfreq(N, 1 / fs)
+            ret = lambda d: np.exp(-2j * np.pi * self._f * d / C)
+            self._H = 10 ** (40 / 20) * (1 + 10 ** (-24 / 20) * ret(60) * np.exp(1j)
+                                         + 10 ** (-30 / 20) * ret(250) * np.exp(2j))
+            self._r20, self._r10 = ret(20), ret(10)
+        return self._f
+
     def cuadro(self, t):
         p = self.p
         fs = p['fs']
         N = int(round(fs * p['Tint']))
+        f = self._cache(N, fs)
         tt = t + np.arange(N) / fs
         x = self.senal_lte(N, fs)
-        X = np.fft.fft(x)
-        f = np.fft.fftfreq(N, 1 / fs)
-        ret = lambda d: np.exp(-2j * np.pi * f * d / C)
+        X = _fft(x)
         lam = C / p['fc']
-        H = 10 ** (40 / 20) * (1 + 10 ** (-24 / 20) * ret(60) * np.exp(1j) + 10 ** (-30 / 20) * ret(250) * np.exp(2j))
-        vig = np.fft.ifft(X * H)
+        vig = _ifft(X * self._H)
         info = dict(dron=False, dist=float('nan'), fd=float('nan'), persona=False, fd_persona=float('nan'))
-        eco = lambda dist: np.fft.ifft(X * ret(dist))
         if self.viento:
-            fase = sum(0.9 * np.sin(2 * np.pi * fv * tt + ph) for fv, ph in zip(self.viento_f, self.viento_ph))
-            vig = vig + 10 ** (-40 / 20) * eco(20) * np.exp(1j * fase)
+            # fase lenta: se calcula cada 64 muestras y se interpola
+            tg = tt[::64]
+            fg = sum(0.9 * np.sin(2 * np.pi * fv * tg + ph) for fv, ph in zip(self.viento_f, self.viento_ph))
+            fase = np.interp(tt, tg, fg)
+            vig = vig + 10 ** (-40 / 20) * _ifft(X * self._r20) * np.exp(1j * fase)
         if self.persona:
             # trota ida y vuelta: velocidad radial +-3,6 m/s con periodo de 9 s
             fd0 = 2 * 3.6 / lam
@@ -321,7 +333,7 @@ class EscenaCampo:
             fdp = np.clip(fdp * 1.4, -fd0, fd0)
             fase = 2 * np.pi * np.cumsum(fdp) / fs
             brazos = 1 + 0.4 * np.cos(2 * np.pi * 1.4 * tt)
-            vig = vig + 10 ** (self.eco_persona / 20) * eco(10) * np.exp(1j * fase) * brazos
+            vig = vig + 10 ** (self.eco_persona / 20) * _ifft(X * self._r10) * np.exp(1j * fase) * brazos
             info.update(persona=True, fd_persona=float(fdp[N // 2]))
         if self.dron:
             tx = np.array([-200.0, 0.0, 15.0])
@@ -333,7 +345,8 @@ class EscenaCampo:
             dist = R1 + R2 - np.linalg.norm(tx)
             fd = -(vel @ (pos - tx) / R1 + vel @ pos / R2) / lam
             helices = 1 + 0.35 * np.cos(2 * np.pi * 180 * tt + 1)
-            vig = vig + 10 ** (self.eco_dron / 20) * eco(dist) * np.exp(2j * np.pi * fd * (tt - t)) * helices
+            eco = _ifft(X * np.exp(-2j * np.pi * f * dist / C))
+            vig = vig + 10 ** (self.eco_dron / 20) * eco * np.exp(2j * np.pi * fd * (tt - t)) * helices
             info.update(dron=True, dist=float(dist), fd=float(fd))
         ruido = lambda: (self.rng.standard_normal(N) + 1j * self.rng.standard_normal(N)) / np.sqrt(2)
         return _adc(10 ** 2.5 * x + ruido()), _adc(vig + ruido()), info

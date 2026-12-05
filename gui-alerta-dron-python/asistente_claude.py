@@ -45,6 +45,16 @@ def buscar_claude():
     return None
 
 
+def entorno_limpio():
+    """Variables de entorno sin las de una sesion de Claude Code que abrio la app
+    (si no, `claude` cree que corre anidado dentro de otra sesion)."""
+    env = QtCore.QProcessEnvironment.systemEnvironment()
+    for k in env.keys():
+        if k == 'CLAUDECODE' or k.startswith('CLAUDE_CODE_'):
+            env.remove(k)
+    return env
+
+
 def carpeta_proyecto():
     """Carpeta raiz del proyecto: la primera, subiendo desde esta, que tenga CLAUDE.md."""
     if os.environ.get('RADAR_PROYECTO'):
@@ -182,7 +192,9 @@ class PanelClaude(QtWidgets.QWidget):
         for term, pre in (('alacritty', ['--working-directory', self.cwd, '-e']), ('gnome-terminal', ['--']), ('konsole', ['-e']), ('xfce4-terminal', ['-x']),
                           ('x-terminal-emulator', ['-e']), ('xterm', ['-e'])):
             if shutil.which(term):
-                subprocess.Popen([term] + pre + args, cwd=self.cwd, start_new_session=True)
+                env = {k: v for k, v in os.environ.items()
+                       if k != 'CLAUDECODE' and not k.startswith('CLAUDE_CODE_')}
+                subprocess.Popen([term] + pre + args, cwd=self.cwd, env=env, start_new_session=True)
                 self._estado(f'Claude Code abierto en {term}.')
                 return
         QtWidgets.QMessageBox.warning(self, 'Claude', 'No encontre ninguna terminal para abrir Claude Code.')
@@ -212,6 +224,7 @@ class PanelClaude(QtWidgets.QWidget):
             args += ['--resume', self.sesion]
         self.proc = QtCore.QProcess(self)
         self.proc.setWorkingDirectory(self.cwd)
+        self.proc.setProcessEnvironment(entorno_limpio())
         self.proc.setProcessChannelMode(QtCore.QProcess.SeparateChannels)
         self.proc.readyReadStandardOutput.connect(self._leer)
         self.proc.finished.connect(self._terminado)
