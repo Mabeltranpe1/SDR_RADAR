@@ -72,6 +72,8 @@ QToolTip {{ background: #21262d; color: {TEXTO}; border: 1px solid {BORDE}; }}
 
 def sonido(tipo='alerta'):
     """Pitido por el parlante (paplay, como en campo.py); si no hay, el beep de Qt."""
+    if os.environ.get('RADAR_SILENCIO'):
+        return
     try:
         fs = 44100
         t = np.arange(int(0.15 * fs)) / fs
@@ -864,6 +866,7 @@ La velocidad mostrada es aproximada (v = fd·λ/2, válida cerca del receptor co
 # ================================================================ autoprueba
 def autoprueba(app, v):
     """Simulacion: iniciar -> calibrar -> activar persona y dron -> esperar alerta -> captura -> salir."""
+    os.environ['RADAR_SILENCIO'] = '1'
     estado = {'fase': 0, 't': time.time()}
     v.btIniciar.click()
 
