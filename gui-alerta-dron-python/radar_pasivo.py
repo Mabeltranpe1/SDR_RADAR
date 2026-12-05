@@ -8,6 +8,19 @@ Prueba sin ventana:  python radar_pasivo.py
 """
 import numpy as np
 
+try:                                     # scipy.fft usa todos los nucleos: ~5-10x mas rapido
+    import os as _os
+    import scipy.fft as _sfft
+    _HILOS = _os.cpu_count() or 1
+
+    def _fft(x, n=None, axis=-1):
+        return _sfft.fft(x, n, axis=axis, workers=_HILOS)
+
+    def _ifft(x, n=None, axis=-1):
+        return _sfft.ifft(x, n, axis=axis, workers=_HILOS)
+except ImportError:                      # solo numpy
+    _fft, _ifft = np.fft.fft, np.fft.ifft
+
 C = 299792458.0
 
 
@@ -15,11 +28,11 @@ def parametros():
     """Parametros por defecto (iluminador: eNB 525041, LTE banda 7)."""
     return dict(
         fc=2652.5e6,      # Hz, frecuencia central de la celda
-        fs=7.68e6,        # Hz, muestreo (c/fs = 39 m por celda de distancia)
+        fs=3.84e6,        # Hz, muestreo (c/fs = 78 m por celda; USB 2 del PC de campo)
         Tint=0.2,         # s, integracion por cuadro (resolucion Doppler 1/T)
         Tlote=1e-3,       # s, lote: Doppler visible +-1/(2*Tlote) = +-500 Hz
         dist_max=1500.0,  # m, maxima distancia biestatica del mapa
-        dist_min=40.0,    # m, se ignora lo mas cercano (residuo de la directa)
+        dist_min=0.0,     # m, 0 = incluir la celda 0 (los blancos a 5-40 m caen ahi; campo 2-dic)
         fd_min=15.0,      # Hz, se ignora |Doppler| menor (lo quieto)
         fd_max=400.0,     # Hz, se ignora |Doppler| mayor
         eca_neg=4,        # coeficientes adelantados del cancelador
@@ -41,21 +54,25 @@ def eca(ref, vig, ntaps, nneg):
     """Resta de la vigilancia la mejor combinacion lineal (minimos cuadrados) de
     copias de la referencia retardadas -nneg..ntaps-1 muestras: elimina la senal
     directa y los ecos quietos. Devuelve (vigilancia limpia, cancelacion en dB)."""
+    # Correlaciones y filtro en el dominio del tiempo: solo hacen falta K retardos,
+    # asi que K productos escalares son mas rapidos que FFT de 2N muestras.
     N = len(vig)
     K = ntaps + nneg
-    nfft = _pot2(2 * N)
-    Rf = np.fft.fft(ref, nfft)
-    Sf = np.fft.fft(vig, nfft)
-    a = np.fft.ifft(np.abs(Rf) ** 2)[:K].copy()      # autocorrelacion de ref
+    a = np.array([np.vdot(ref[:N - k], ref[k:]) for k in range(K)])    # autocorrelacion de ref
     a[0] = a[0].real * (1 + 1e-7)                    # regularizacion minima
-    b = np.fft.ifft(Sf * np.conj(Rf))                # correlacion vig-ref
-    b = np.r_[b[nfft - nneg:], b[:ntaps]]
+    ds = np.arange(-nneg, ntaps)                     # retardos de las copias de ref
+    b = np.array([np.vdot(ref[:N - d], vig[d:]) if d >= 0 else np.vdot(ref[-d:], vig[:N + d])
+                  for d in ds])                      # correlacion vig-ref
     i = np.arange(K)
     d = i[:, None] - i[None, :]
     A = np.where(d >= 0, a[np.abs(d)], np.conj(a[np.abs(d)]))
     w = np.linalg.solve(A, b)
-    e = np.fft.ifft(Rf * np.fft.fft(w, nfft))
-    out = vig - e[nneg:N + nneg]
+    out = np.array(vig, dtype=complex)
+    for wk, dk in zip(w, ds):                        # out[n] = vig[n] - sum_d w_d ref[n-d]
+        if dk >= 0:
+            out[dk:] -= wk * ref[:N - dk]
+        else:
+            out[:N + dk] -= wk * ref[-dk:]
     canc = 10 * np.log10(np.mean(np.abs(vig) ** 2) / np.mean(np.abs(out) ** 2))
     return out, canc
 
@@ -69,9 +86,9 @@ def mapa_rd(ref, vig, fs, L, nlags):
     idx = np.arange(L + nlags)[None, :] + (np.arange(M) * L)[:, None]
     S = vig[idx]
     nfft = _pot2(L + nlags)
-    X = np.fft.ifft(np.fft.fft(S, nfft, 1) * np.conj(np.fft.fft(R, nfft, 1)), axis=1)[:, :nlags]
+    X = _ifft(_fft(S, nfft, 1) * np.conj(_fft(R, nfft, 1)), axis=1)[:, :nlags]
     win = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(M) / (M - 1))
-    Y = np.fft.fftshift(np.fft.fft(X * win[:, None], axis=0), axes=0)
+    Y = np.fft.fftshift(_fft(X * win[:, None], axis=0), axes=0)
     dop = (np.arange(M) - M // 2) * fs / (L * M)
     return np.abs(Y) ** 2, dop, np.arange(nlags) * C / fs
 
@@ -141,6 +158,185 @@ def calibrar(picos_lin, pfa):
     u = max(mu - beta * np.log(-np.log(1 - pfa)), x.max())
     return dict(n=len(x), pfa=pfa, umbral=u, umbral_dB=10 * np.log10(u),
                 media_dB=10 * np.log10(x.mean()), max_dB=10 * np.log10(x.max()))
+
+
+# ----------------------------------------------------- detector integrado
+def columna_dt(r, ncel=3):
+    """Columna del espectrograma Doppler-tiempo (como espectrograma.py): para
+    cada Doppler, el maximo del mapa en las ncel primeras celdas de distancia
+    (0-156 m con fs 3,84 MHz), en dB sobre el piso. NaN en las lineas LTE."""
+    Y = r['mapa_dB'][:, :ncel].max(1).copy()
+    Y[~r['usable_fd']] = np.nan
+    return Y
+
+
+def velocidad(fd, fc):
+    """Velocidad radial aproximada (m/s) de un blanco cerca del receptor:
+    v = fd * lambda / 2 (con la torre lejos, el camino cambia ~2 veces lo que
+    se acerca o aleja el blanco). fd > 0 = se acerca."""
+    return fd * (C / fc) / 2
+
+
+class DetectorIntegrado:
+    """Perfil Doppler de las celdas de distancia cercanas, integrado K cuadros.
+
+    Lo que se aprendio en campo (bitacora, 2-dic): el CFAR cuadro a cuadro pierde
+    ecos que si se ven en el espectrograma Doppler-tiempo. Este detector mira lo
+    mismo que el espectrograma: el maximo de las primeras `ncel` celdas de
+    distancia en cada Doppler, promediado K cuadros (con tolerancia de +-1 celda
+    Doppler para seguir un blanco que acelera). El numero que decide es el pico
+    del perfil sobre su mediana. En la carrera del 2-dic (d2_montaje28_correr):
+    CFAR 3/95 cuadros detectados; este detector con K=5, 52/95, sin falsas alarmas.
+    """
+
+    def __init__(self, K=5, ncel=1, fd_max=200.0):
+        self.K, self.ncel, self.fd_max = int(K), int(ncel), float(fd_max)
+        self.hist = []
+
+    def reiniciar(self):
+        self.hist = []
+
+    def actualizar(self, r, p):
+        """r = salida de procesar(). Devuelve dict con columna (dB, para la cascada),
+        pico_lin / pico_dB / pico_fd del perfil integrado y ok (Doppler usados)."""
+        dop = r['dop']
+        Y = (10 ** (r['mapa_dB'][:, :self.ncel] / 10)).max(1)
+        ok = r['usable_fd'] & (np.abs(dop) >= p['fd_min']) & (np.abs(dop) <= self.fd_max)
+        if self.hist and self.hist[-1].shape != Y.shape:
+            self.hist = []
+        self.hist = (self.hist + [Y])[-self.K:]
+        H = np.array(self.hist)
+        H = np.maximum(np.maximum(H, np.roll(H, 1, 1)), np.roll(H, -1, 1)).mean(0)
+        col = 10 * np.log10(Y)
+        col[~r['usable_fd']] = np.nan
+        if not ok.any():
+            return dict(columna=col, pico_lin=0.0, pico_dB=float('nan'), pico_fd=float('nan'), ok=ok,
+                        lleno=len(self.hist) == self.K)
+        v = H[ok]
+        i = int(v.argmax())
+        lin = float(v[i] / np.median(v))
+        return dict(columna=col, pico_lin=lin, pico_dB=10 * np.log10(lin), pico_fd=float(dop[ok][i]), ok=ok,
+                    lleno=len(self.hist) == self.K)
+
+
+# ------------------------------------------------------------ grabaciones
+def abrir_npz(ruta):
+    """Abre una grabacion .npz sin cargarla en RAM: los arreglos grandes (ref, vig)
+    se devuelven como np.memmap (las capturas de campo pesan 1-3 GB). Funciona con
+    los .npz sin comprimir que escribe np.savez (campo.py); si estan comprimidos
+    se cargan normalmente."""
+    import zipfile
+    zf = zipfile.ZipFile(ruta)
+    out = {}
+    with open(ruta, 'rb') as fh:
+        for info in zf.infolist():
+            k = info.filename[:-4] if info.filename.endswith('.npy') else info.filename
+            if info.compress_type != zipfile.ZIP_STORED or info.file_size < (1 << 20):
+                with zf.open(info) as m:
+                    out[k] = np.lib.format.read_array(m, allow_pickle=False)
+                continue
+            fh.seek(info.header_offset)
+            h = fh.read(30)
+            fh.seek(info.header_offset + 30 + int.from_bytes(h[26:28], 'little') + int.from_bytes(h[28:30], 'little'))
+            ver = np.lib.format.read_magic(fh)
+            leer = np.lib.format.read_array_header_1_0 if ver == (1, 0) else np.lib.format.read_array_header_2_0
+            forma, fortran, dt = leer(fh)
+            out[k] = np.memmap(ruta, dt, 'r', fh.tell(), forma, 'F' if fortran else 'C')
+    return out
+
+
+def leer_protocolo(texto):
+    """Protocolo guardado por campo.py: '10,30' (quieto / corre / quieto) o
+    '0:corto,10:despega,18:inicio,38:fin'. Devuelve [(t_s, etiqueta)]."""
+    nombres = {'corto': 'quieto (grabando)', 'inicio': 'CORRE / VUELA', 'fin': 'PARA', 'despega': 'despega',
+               'doble': 'termina'}
+    texto = str(texto).strip()
+    if not texto or texto == 'None':
+        return []
+    try:
+        if ':' in texto:
+            ev = [(float(e.split(':')[0]), e.split(':')[1]) for e in texto.split(',')]
+        else:
+            a, b = (float(x) for x in texto.split(','))
+            ev = [(0.0, 'corto'), (a, 'inicio'), (b, 'fin')]
+    except ValueError:
+        return []
+    return [(t, nombres.get(n, n)) for t, n in ev]
+
+
+# ------------------------------------------------- escena de campo simulada
+class EscenaCampo:
+    """Escena parecida a las pruebas del campus (fs 3,84 MHz, torre a ~200 m):
+    senal LTE con estructura cada 10 ms (lineas en multiplos de 100 Hz),
+    trayectos quietos, clutter de ramas/viento, una persona trotando ida y
+    vuelta a 5-10 m (+-60-70 Hz) y un dron que va y viene entre 15 y 75 m.
+    Las potencias se dan en dB respecto al ruido por muestra."""
+
+    def __init__(self, p):
+        self.p = p
+        self.rng = np.random.default_rng(7)
+        # viento: suma de pocas sinusoides lentas de fase (ramas que se mecen)
+        self.viento_f = self.rng.uniform(0.3, 3.0, 6)
+        self.viento_ph = self.rng.uniform(0, 2 * np.pi, 6)
+        self.persona, self.dron, self.viento = False, False, True
+        self.eco_persona, self.eco_dron = -38.0, -41.0
+        self.v_dron = 8.0
+
+    def senal_lte(self, N, fs):
+        nfft, ncp = 256, 18                       # 3,84 MHz: simbolo de 66,7 us + prefijo
+        nsym = -(-N // (nfft + ncp))
+        act = 90
+        k = np.r_[1:act + 1, nfft - act:nfft]
+        sc = np.zeros((nsym, nfft), complex)
+        sc[:, k] = (np.sign(self.rng.standard_normal((nsym, len(k))))
+                    + 1j * np.sign(self.rng.standard_normal((nsym, len(k)))))
+        x = np.fft.ifft(sc, axis=1)
+        x = np.hstack([x[:, -ncp:], x]).ravel()[:N]
+        # estructura de trama de 10 ms: subtramas 0 y 5 mas cargadas (sincronismo y control)
+        sub = (np.arange(N) / fs * 1000).astype(int) % 10
+        x *= 1 + 0.12 * (sub == 0) + 0.06 * (sub == 5)
+        return x / np.sqrt(np.mean(np.abs(x) ** 2))
+
+    def cuadro(self, t):
+        p = self.p
+        fs = p['fs']
+        N = int(round(fs * p['Tint']))
+        tt = t + np.arange(N) / fs
+        x = self.senal_lte(N, fs)
+        X = np.fft.fft(x)
+        f = np.fft.fftfreq(N, 1 / fs)
+        ret = lambda d: np.exp(-2j * np.pi * f * d / C)
+        lam = C / p['fc']
+        H = 10 ** (40 / 20) * (1 + 10 ** (-24 / 20) * ret(60) * np.exp(1j) + 10 ** (-30 / 20) * ret(250) * np.exp(2j))
+        vig = np.fft.ifft(X * H)
+        info = dict(dron=False, dist=float('nan'), fd=float('nan'), persona=False, fd_persona=float('nan'))
+        eco = lambda dist: np.fft.ifft(X * ret(dist))
+        if self.viento:
+            fase = sum(0.9 * np.sin(2 * np.pi * fv * tt + ph) for fv, ph in zip(self.viento_f, self.viento_ph))
+            vig = vig + 10 ** (-40 / 20) * eco(20) * np.exp(1j * fase)
+        if self.persona:
+            # trota ida y vuelta: velocidad radial +-3,6 m/s con periodo de 9 s
+            fd0 = 2 * 3.6 / lam
+            fdp = fd0 * np.sin(2 * np.pi * tt / 9.0)
+            fdp = np.clip(fdp * 1.4, -fd0, fd0)
+            fase = 2 * np.pi * np.cumsum(fdp) / fs
+            brazos = 1 + 0.4 * np.cos(2 * np.pi * 1.4 * tt)
+            vig = vig + 10 ** (self.eco_persona / 20) * eco(10) * np.exp(1j * fase) * brazos
+            info.update(persona=True, fd_persona=float(fdp[N // 2]))
+        if self.dron:
+            tx = np.array([-200.0, 0.0, 15.0])
+            u = (self.v_dron * tt[N // 2]) % 120
+            xx, sx = (15 + u, 1) if u < 60 else (135 - u, -1)
+            pos = np.array([xx * 0.5, xx * 0.85, 25.0])
+            vel = sx * self.v_dron * np.array([0.5, 0.85, 0.0])
+            R1, R2 = np.linalg.norm(pos - tx), np.linalg.norm(pos)
+            dist = R1 + R2 - np.linalg.norm(tx)
+            fd = -(vel @ (pos - tx) / R1 + vel @ pos / R2) / lam
+            helices = 1 + 0.35 * np.cos(2 * np.pi * 180 * tt + 1)
+            vig = vig + 10 ** (self.eco_dron / 20) * eco(dist) * np.exp(2j * np.pi * fd * (tt - t)) * helices
+            info.update(dron=True, dist=float(dist), fd=float(fd))
+        ruido = lambda: (self.rng.standard_normal(N) + 1j * self.rng.standard_normal(N)) / np.sqrt(2)
+        return _adc(10 ** 2.5 * x + ruido()), _adc(vig + ruido()), info
 
 
 # ------------------------------------------------------------------ simulador
